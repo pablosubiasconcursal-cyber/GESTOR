@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Gestión de Turnos – UI</title>
+  <style>
+    :root { font-family: system-ui, sans-serif; }
+    body { margin: 24px; }
+    h1 { margin: 0 0 16px; }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+    input, button { padding:8px 10px; font-size:14px; }
+    button { cursor:pointer; border:1px solid #ddd; border-radius:8px; background:#f7f7f7; }
+    button:hover { background:#eee; }
+    .card { border:1px solid #e5e5e5; border-radius:12px; padding:12px; margin:16px 0; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border:1px solid #ddd; padding:8px; vertical-align: top; }
+    th { background:#fafafa; text-align:left; }
+    .pill { display:inline-block; padding:3px 8px; margin:2px 4px 2px 0; border-radius:999px; border:1px solid #ddd; background:#fff; }
+    .muted { color:#666; }
+    .danger { color:#b00020; }
+    .ok { color:#0a7f3f; }
+  </style>
+</head>
+<body>
+  <h1>Gestión de Turnos – Vista rápida</h1>
+
+  <div class="row">
+    <label>Inicio: <input type="date" id="start"></label>
+    <label>Fin: <input type="date" id="end"></label>
+    <button id="btnRun">Generar plan</button>
+    <button id="btnExport" disabled>Exportar CSV</button>
+    <span id="msg" class="muted"></span>
+  </div>
+
+  <div class="card">
+    <div id="metrics" class="muted">Métricas: —</div>
+    <div id="conflicts"></div>
+  </div>
+
+  <div id="tableWrap" class="card"></div>
+
+<script>
+const api = location.origin; // mismo host: http://localhost:8000
+let EMP = new Map();   // id -> nombre
+let SHIFT = new Map(); // id -> {label,start,end}
+let LAST_PLAN = null;
+
+function fmtDate(d) { return d.toISOString().slice(0,10); }
+
+async function preload() {
+  // Prefill fechas (hoy y +6)
+  const d0 = new Date();
+  const d1 = new Date(Date.now() + 6*86400000);
+  document.getElementById('start').value = fmtDate(d0);
+  document.getElementById('end').value   = fmtDate(d1);
+
+  // Cargar catálogos
+  const [emps, shifts] = await Promise.all([
+    fetch(api + '/employees/').then(r=>r.json()),
+    fetch(api + '/shifts/').then(r=>r.json())
+  ]);
+  for (const e of emps) EMP.set(e.id, e.name);
+  for (const s of shifts) SHIFT.set(s.id, {label:s.label, start:s.start_time, end:s.end_time});
+}
+
+function groupAssignments(assignments){
+  // { date: { slot: [employee_id,…] } }
+  const byDate = {};
+  const allSlots = new Set();
+  for (const a of assignments) {
+    byDate[a.date] ||= {};
+    byDate[a.date][a.slot] ||= [];
+    byDate[a.date][a.slot].push(a.employee_id);
+    allSlots.add(a.slot);
+  }
+  // slots ordenados por inicio HH:MM
+  const slots = Array.from(allSlots).sort((A,B)=>A.localeCompare(B));
+  const days = Object.keys(byDate).sort();
+  return { byDate, slots, days };
+}
+
+function renderTable(assignments){
+  const {byDate, slots, days} = groupAssignments(assignments);
+  if (days.length === 0) {
+    document.getElementById('tableWrap').innerHTML = '<span class="muted">Sin asignaciones.</span>';
+    return;
+  }
+  let html = '<table><thead><tr><th>Día</th>';
+  for (const s of slots) html += `<th>${s}</th>`;
+  html += '</tr></thead><tbody>';
+  for (const d of days){
+    html += `<tr><td><strong>${d}</strong></td>`;
+    for (const s of slots){
+      const ids = (byDate[d][s]||[]);
+      const pills = ids.map(id => `<span class="pill">${EMP.get(id) || ('Empleado '+id)}</span>`).join('');
+      html += `<td>${pills || '<span class="muted">—</span>'}</td>`;
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table>';
+  document.getElementById('tableWrap').innerHTML = html;
+}
+
+function renderMetrics(metrics, conflicts){
+  const m = document.getElementById('metrics');
+  m.textContent = `Métricas: días=${metrics.days} · asignaciones=${metrics.assignments} · conflictos=${metrics.conflicts}`;
+  const c = document.getElementById('conflicts');
+  if (conflicts && conflicts.length){
+    c.innerHTML = '<div class="danger"><strong>Conflictos</strong></div>' + 
+      conflicts.map(x=>`<div class="danger">• ${x}</div>`).join('');
+  } else {
+    c.innerHTML = '<div class="ok">Sin conflictos de cobertura.</div>';
+  }
+}
+
+function exportCSV(plan){
+  const rows = [['plan_id','date','slot','employee_id','employee_name','shift_label']];
+  for (const a of plan.assignments){
+    const empName = EMP.get(a.employee_id) || '';
+    const sh = SHIFT.get(a.shift_id);
+    const label = sh ? sh.label : '';
+    rows.push([plan.plan_id, a.date, a.slot, a.employee_id, empName, label]);
+  }
+  const csv = rows.map(r => r.map(v => `"${String(v).replaceAll('"','""')}"`).join(',')).join('\r\n');
+  const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = `plan_${plan.plan_id}.csv`; a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function runPlan(){
+  const start = document.getElementById('start').value;
+  const end   = document.getElementById('end').value;
+  document.getElementById('msg').textContent = 'Generando…';
+  const res = await fetch(api + '/plan/run', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({start_date:start, end_date:end, mode:'greedy'})
+  });
+  if (!res.ok){
+    const t = await res.text();
+    document.getElementById('msg').textContent = 'Error: ' + t;
+    return;
+  }
+  const plan = await res.json();
+  LAST_PLAN = plan;
+  document.getElementById('btnExport').disabled = false;
+  document.getElementById('msg').textContent = 'Listo';
+  renderMetrics(plan.metrics, plan.conflicts);
+  renderTable(plan.assignments);
+}
+
+document.getElementById('btnRun').addEventListener('click', runPlan);
+document.getElementById('btnExport').addEventListener('click', ()=> LAST_PLAN && exportCSV(LAST_PLAN));
+
+preload().catch(e=>{
+  document.getElementById('msg').textContent = 'Error cargando catálogos: ' + e;
+});
+</script>
+</body>
+</html>
